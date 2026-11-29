@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.8
+- New option, "Hide Blizzard's duplicate buff icons (not in PvP)". It moves the buffs Cup Check tracks out of Blizzard's Group Frame Buffs list, so only Cup Check's missing-buff icons show in groups and raids. In battlegrounds, where the client hides buff data from addons, the icons are switched back on for Blizzard's frames, and hidden again when you leave. Unticking restores your original layout. Off by default; ticking it reloads the UI.
+
 ## 0.3.7
 - Battlegrounds: the client hides all buff data from addons, so Cup Check now shows no icons there instead of false "missing" ones, and prints a one-time chat line saying so.
 - Fixed icons staying on the wrong player after raid roster changes, including self-only buffs such as Inner Fire appearing on other players.

@@ -633,6 +633,121 @@ local function PositionMinimapButton()
     b:SetShown(db.minimapShow)
 end
 
+---------------------------------------------------------------------------
+-- Blizzard's Group Frame Buffs: hide the duplicates of tracked buffs outside battlegrounds, show them in battlegrounds.
+-- Layout data is "<version>|" + base64(compress(CBOR(table))). Per class/spec key, the active layout's [4] list holds
+-- the spell IDs hidden from "Group Frame Buffs".
+---------------------------------------------------------------------------
+local function LayoutCall(fn, ...)
+    if not (C_CooldownViewer and C_CooldownViewer[fn]) then return false, "C_CooldownViewer." .. fn .. " missing" end
+    return pcall(C_CooldownViewer[fn], ...)
+end
+
+local function DecodeLayout(str)
+    local enc = C_EncodingUtil
+    if type(str) ~= "string" or not (enc and enc.DecodeBase64 and enc.DecompressString and enc.DeserializeCBOR) then return nil end
+    local ok, tbl = pcall(function()
+        return enc.DeserializeCBOR(enc.DecompressString(enc.DecodeBase64(str:match("^%d+|(.*)$") or str)))
+    end)
+    return ok and type(tbl) == "table" and tbl or nil
+end
+
+local function EncodeLayout(tbl)
+    local enc = C_EncodingUtil
+    if not (enc and enc.SerializeCBOR and enc.CompressString and enc.EncodeBase64) then return nil end
+    local ok, str = pcall(function() return "1|" .. enc.EncodeBase64(enc.CompressString(enc.SerializeCBOR(tbl))) end)
+    return ok and str or nil
+end
+
+local function FlatLayout(v)
+    if type(v) ~= "table" then return tostring(v) end
+    local parts = {}
+    for k, x in pairs(v) do parts[#parts + 1] = tostring(k) .. "=" .. FlatLayout(x) end
+    table.sort(parts)
+    return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function EachHiddenList(tbl, fn)
+    for k, layouts in pairs(tbl[3] or {}) do
+        local active = tbl[2] and tbl[2][k]
+        local layout = type(layouts) == "table" and layouts[active]
+        if type(layout) == "table" and type(layout[4]) == "table" then fn(tostring(k), layout[4]) end
+    end
+end
+
+-- Writes a modified layout back, but only after checking that our encoder reproduces the data we read.
+local function WriteLayout(tbl)
+    local str = EncodeLayout(tbl)
+    if not str then Print("layout: could not encode") return false end
+    local check = DecodeLayout(str)
+    if not check or FlatLayout(check) ~= FlatLayout(tbl) then Print("layout: round-trip check failed, nothing written") return false end
+    local ok, err = LayoutCall("SetLayoutData", str)
+    if not ok then Print("layout: write failed: " .. tostring(err)) return false end
+    return true
+end
+
+-- mode: "hidden" (duplicates hidden), "shown" (Blizzard draws them), or "restore" (put back what the layout had
+-- before we first touched it). Returns true plus the number of changes when the layout was rewritten.
+local function SyncGroupBuffs(mode)
+    if not db or InCombatLockdown() then return false end
+    local ok, data = LayoutCall("GetLayoutData")
+    local tbl = ok and DecodeLayout(data)
+    local okI, items = LayoutCall("GetGroupBuffItems")
+    if not tbl or not okI or type(items) ~= "table" then return false end
+    local restore = mode == "restore"
+    if restore and not db.groupBuffsOrig then return false end
+    local names = {}
+    for _, b in ipairs(tracked) do
+        names[b.name] = true
+        for _, n in ipairs(ALT_AURAS[b.name] or {}) do names[n] = true end
+    end
+    local ids = {}
+    for _, it in pairs(items) do
+        if type(it) == "table" and it.spellID and (names[it.name] or (restore and db.groupBuffsOrig[it.spellID] ~= nil)) then
+            ids[#ids + 1] = it.spellID
+        end
+    end
+    if #ids == 0 then return false end
+    local first = not restore and not db.groupBuffsOrig
+    local orig = first and {} or nil
+    local changed = 0
+    EachHiddenList(tbl, function(k, arr)
+        for _, id in ipairs(ids) do
+            local at
+            for i, x in ipairs(arr) do if x == id then at = i break end end
+            if orig and orig[id] == nil then orig[id] = at ~= nil end
+            local wantHidden = (mode == "hidden")
+            if restore then wantHidden = db.groupBuffsOrig[id] end
+            if wantHidden == nil then -- nothing recorded for this one
+            elseif wantHidden and not at then arr[#arr + 1] = id; changed = changed + 1
+            elseif not wantHidden and at then table.remove(arr, at); changed = changed + 1 end
+        end
+    end)
+    if first then db.groupBuffsOrig = orig end
+    if changed > 0 and not WriteLayout(tbl) then return false end
+    if restore then db.groupBuffsOrig = nil end
+    return changed > 0, changed
+end
+
+local groupBuffsState   -- what we last applied this session: "hidden", "shown" or "restore"
+
+local function AutoLayout(force)
+    if not db or InCombatLockdown() then return end
+    local _, instanceType = IsInInstance()
+    local want
+    if not db.manageGroupBuffs then want = db.groupBuffsOrig and "restore" or nil
+    else want = (instanceType == "pvp") and "shown" or "hidden" end
+    if not want or (not force and want == groupBuffsState) then return end
+    local changed, n = SyncGroupBuffs(want)
+    groupBuffsState = want
+    if changed then
+        Print(want == "shown" and ("Battleground: " .. n .. " buff icon(s) handed to Blizzard's frames")
+            or want == "hidden" and ("Blizzard's duplicate buff icons hidden (" .. n .. ")")
+            or "Blizzard's group frame buffs restored")
+        return true
+    end
+end
+
 local function ApplyAll(rescan)
     PositionMinimapButton()
     Safe("frames", ApplyFrameMode)
@@ -686,7 +801,7 @@ end
 
 local function CreateOptions()
     local f = CreateFrame("Frame", "CupCheckOptions", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(400, 716)
+    f:SetSize(400, 790)
     f:SetPoint("CENTER")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -775,6 +890,7 @@ local function CreateOptions()
                 db.tracked[self.key] = not self.tracked
             end
             ApplyAll()
+            AutoLayout(true)
             f:GetScript("OnShow")(f)
         end)
         cols[key][i] = r
@@ -843,6 +959,22 @@ local function CreateOptions()
     wsNote:SetWidth(340)
     wsNote:SetJustifyH("LEFT")
     wsNote:SetText("Shows even with \"Display Only Dispellable Debuffs\" on, since it can't be dispelled.")
+
+    MakeCheck(f, "Hide Blizzard's duplicate buff icons (not in PvP)", -686,
+        function() return db.manageGroupBuffs end,
+        function(v)
+            db.manageGroupBuffs = v
+            if InCombatLockdown() then Print("in combat; will apply when it ends") return end
+            if AutoLayout(true) then
+                Print("reloading to apply it")
+                C_Timer.After(0.5, ReloadUI)
+            end
+        end)
+    local mgNote = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    mgNote:SetPoint("TOPLEFT", 44, -710)
+    mgNote:SetWidth(340)
+    mgNote:SetJustifyH("LEFT")
+    mgNote:SetText("Hides Blizzard's own icons for the buffs you track, so only Cup Check's missing-buff icons show. In battlegrounds the client hides buff data from addons, so the icons are switched back on there. Unticking restores them.")
 
     local tagline = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     tagline:SetPoint("TOP", logo, "BOTTOM", 0, -4)
@@ -1053,6 +1185,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
         C_Timer.After(6, function() ApplyAll(true) end)
     elseif event == "PLAYER_REGEN_ENABLED" then
         if pendingApply then ApplyAll(true) else RefreshAll() end
+        AutoLayout()
     else -- PLAYER_ENTERING_WORLD, GROUP_ROSTER_UPDATE, SPELLS_CHANGED
         if event == "GROUP_ROSTER_UPDATE" then
             -- Frames now show different players; held icons belong to the old ones. Drop them, the next read redraws.
@@ -1061,6 +1194,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3, arg4)
             end
         end
         if event == "PLAYER_ENTERING_WORLD" then
+            C_Timer.After(2, function() Safe("group buffs", AutoLayout) end)
             C_Timer.After(3, function()
                 local _, instanceType = IsInInstance()
                 if instanceType == "pvp" and AurasLocked("raid1") then
